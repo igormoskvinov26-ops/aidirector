@@ -189,16 +189,84 @@ pause
 """
 
 
+UPDATE_COMMAND = r"""#!/usr/bin/env bash
+# Обновление Пульта на Mac до {VERSION}: двойной щелчок по этому файлу.
+# Пульт ищется в ~/rubl-director. Если он в другой папке — в Терминале:
+#   RUBL_DIR=/путь/к/пульту bash UPDATE.command
+# Собран installer/build_update.py.
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+TARGET="${RUBL_DIR:-$HOME/rubl-director}"
+VERSION="{VERSION}"
+pause() { echo; read -r -p "Нажмите Enter, окно можно закрыть..." _ || true; }
+
+echo "── Обновление Пульта до $VERSION ──────────────────"
+if [ ! -f "$TARGET/local/docker-compose.yml" ]; then
+    echo "  ✗ Пульт не найден в $TARGET"
+    echo "    Если он в другой папке, в Терминале:"
+    echo "    RUBL_DIR=/путь/к/пульту bash \"$HERE/UPDATE.command\""
+    pause; exit 1
+fi
+case "$HERE/" in "$TARGET"/*) echo "  ✗ Распакуйте архив в другую папку (например, Загрузки), не внутрь Пульта."; pause; exit 1;; esac
+
+echo "  Делаю резервную копию текущей версии …"
+mkdir -p "$TARGET/backups"
+rsync -a --delete --exclude node_modules --exclude .venv --exclude __pycache__ \
+    --exclude output --exclude .git --exclude .env --exclude backups \
+    "$TARGET/" "$TARGET/backups/app-previous/" >/dev/null 2>&1 || true
+
+echo "  Копирую файлы в $TARGET …"
+# Папки кода — зеркально: файлы чужих сборок удаляются (из-за них на
+# Windows вставало обновление базы, 25.11.2026). .env (настройки и пароли),
+# output (журнал обзвона) и база (том Docker) лежат вне этих папок.
+for d in backend frontend local scripts assets docs; do
+    if ! rsync -a --delete --exclude node_modules --exclude .venv --exclude __pycache__ \
+            --exclude output --exclude .git --exclude .env \
+            "$HERE/app/$d/" "$TARGET/$d/"; then
+        echo "  ✗ Не удалось скопировать $d."; pause; exit 1
+    fi
+done
+for f in "$HERE"/app/.dockerignore "$HERE"/app/.env.example "$HERE"/app/README.md; do
+    [ -f "$f" ] && cp "$f" "$TARGET/"
+done
+rm -f "$TARGET/backend/alembic/versions/0013_yclients_id_bigint.py" \
+      "$TARGET/backend/alembic/versions/0014_merge_foreign_heads.py"
+chmod +x "$TARGET"/local/*.sh "$TARGET"/local/*.command 2>/dev/null
+xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+echo "  ✓ Файлы обновлены"
+
+echo "  Пересобираю и запускаю (5–10 минут)…"
+if ! bash "$TARGET/local/start.sh"; then
+    echo "  Первая попытка не удалась. Пробую ещё раз через 20 секунд…"
+    sleep 20
+    if ! bash "$TARGET/local/start.sh"; then
+        echo "  ✗ Запуск не удался — сфотографируйте это окно и пришлите."; pause; exit 1
+    fi
+fi
+echo ""
+echo "  ✓ Готово. В правом нижнем углу Пульта должно быть «Пульт v$VERSION»."
+pause
+"""
+
+
 def main(версия: str, заметки: Path) -> Path:
     файлы = файлы_из_git()
     проверки(версия, файлы)
     имя = f"Rubl-Director-{версия}"
     readme = (
-        f"РублЪ Пульт {версия} — обновление для Windows\n\n"
-        "1. Распакуйте архив целиком (правая кнопка — «Извлечь все»).\n"
-        "2. Дважды щёлкните UPDATE.bat. Дождитесь «Готово» (5–10 минут: собирается новый образ).\n"
-        f"3. Откройте Пульт как обычно. Внизу справа должно быть «Пульт v{версия}».\n\n"
-        "Если в конце «ОШИБКА» — снимок окна и файл от Собрать-Диагностику.bat.\n\n"
+        f"РублЪ Пульт {версия} — обновление. Один архив для Windows и для Mac.\n\n"
+        "Windows:\n"
+        "  1. Распакуйте архив целиком (правая кнопка — «Извлечь все»).\n"
+        "  2. Дважды щёлкните UPDATE.bat. Дождитесь «Готово» (5–10 минут: собирается новый образ).\n"
+        f"  3. Откройте Пульт как обычно. Внизу справа должно быть «Пульт v{версия}».\n"
+        "  Если в конце «ОШИБКА» — снимок окна и файл от Собрать-Диагностику.bat.\n\n"
+        "Mac:\n"
+        "  1. Распакуйте в Терминале одной строкой (так macOS не испортит русские имена):\n"
+        f"       ditto -x -k ~/Downloads/{имя}.zip ~/Downloads/\n"
+        f"  2. Двойной щелчок по UPDATE.command в папке ~/Downloads/{имя}.\n"
+        "     Если macOS не даёт открыть — правая кнопка по файлу → «Открыть» → подтвердить.\n"
+        f"  3. Дождитесь «Готово» и откройте Пульт. Внизу справа — «Пульт v{версия}».\n"
+        "  Пульт ищется в папке ~/rubl-director.\n\n"
         f"Что нового в {версия}:\n"
         + заметки.read_text(encoding="utf-8").rstrip() + "\n\n"
         + (HERE / "changelog-9.25.txt").read_text(encoding="utf-8").rstrip() + "\n\n"
@@ -211,6 +279,10 @@ def main(версия: str, заметки: Path) -> Path:
             z.write(REPO / f, f"{имя}/app/{f}")
         z.writestr(f"{имя}/UPDATE.bat", crlf(UPDATE_BAT.replace("{VERSION}", версия)))
         z.writestr(f"{имя}/README.txt", crlf(readme))
+        команда = zipfile.ZipInfo(f"{имя}/UPDATE.command", date_time=(2026, 1, 1, 0, 0, 0))
+        команда.external_attr = (0o100755 << 16)  # исполняемый на Mac
+        команда.compress_type = zipfile.ZIP_DEFLATED
+        z.writestr(команда, UPDATE_COMMAND.replace("{VERSION}", версия).encode("utf-8"))
         z.write(HERE / "run-diagnostics.ps1", f"{имя}/run-diagnostics.ps1")
         z.write(HERE / "Собрать-Диагностику.bat", f"{имя}/Собрать-Диагностику.bat")
 
