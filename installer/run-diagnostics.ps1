@@ -1,91 +1,251 @@
 ﻿# ==========================================================================
-#  Собирает диагностику Директора (логи запуска, состояние Docker, журнал
-#  контейнеров) в один файл на Рабочем столе и открывает его.
+#  Диагностика Пульта: проверяет всю цепочку подключения и складывает
+#  результат в один Markdown-файл на Рабочем столе (и рядом с этим скриптом).
+#  Этот файл владелец передаёт разработчику.
 #
-#  Работает независимо от того, запускается ли Директор вообще — именно
-#  поэтому это отдельный скрипт, а не часть bootstrap.ps1: если Директор
-#  в цикле падает, тот же PowerShell должен суметь снять с него диагностику.
+#  Сначала — сводка с ответом «работает / не работает и на каком шаге»,
+#  ниже — подробности: журналы установки, контейнеров, базы.
 #
-#  Имена переменных латиницей — по той же причине, что и в bootstrap.ps1:
-#  штатный PowerShell 5.1 без метки кодировки читает .ps1 как ANSI.
+#  Ничего не меняет: только читает. Пароли и ключи в отчёт не попадают:
+#  из .env берутся только безопасные строки, в журналах токены затираются.
+#
+#  Работает, даже если Пульт не запускается: каждая проверка отдельно и с
+#  ограничением по времени — зависший Docker не вешает весь сбор.
+#
+#  Имена переменных латиницей: PowerShell 5.1 читает .ps1 как ANSI, если в
+#  файле нет BOM, а с BOM он сохраняется сборкой (installer/build_update.py).
 # ==========================================================================
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Continue'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
 $Target = Join-Path $env:LOCALAPPDATA 'RublDirector'
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$out = Join-Path ([Environment]::GetFolderPath('Desktop')) "диагностика-пульт-$stamp.txt"
+$AppDir = Join-Path $Target 'app'
+$EnvFile = Join-Path $AppDir '.env'
+$Stamp = Get-Date -Format 'yyyyMMdd-HHmm'
+$Desktop = [Environment]::GetFolderPath('Desktop')
+$OutName = "диагностика-пульт-$Stamp.md"
+$Out = Join-Path $Desktop $OutName
 
-function Add-Section {
-    param([string]$Title, [scriptblock]$Body)
-    Add-Content -Path $out -Value "`r`n==================== $Title ====================" -Encoding UTF8
-    # Строки, которые docker и alembic пишут в поток ошибок, PowerShell 5.1
-    # заворачивает в NativeCommandError с «At C:\...» на пол-экрана. Берём
-    # только их текст.
-    $ErrorActionPreference = 'Continue'
+$Lines = New-Object System.Collections.Generic.List[string]
+$Summary = New-Object System.Collections.Generic.List[string]
+
+function Add-Line([string]$text) { $Lines.Add($text) | Out-Null }
+
+function Hide-Secrets([string]$text) {
+    if (-not $text) { return $text }
+    $text = $text -replace '(?i)(bearer\s+)[A-Za-z0-9._\-]+', '$1***'
+    $text = $text -replace '(?i)((password|passwd|token|secret|api[_-]?key)\s*[=:]\s*)[^\s,;''"]+', '$1***'
+    $text = $text -replace '(?i)(postgresql(\+\w+)?://[^:/\s]+:)[^@\s]+@', '$1***@'
+    return $text
+}
+
+function Run-Native([string]$exe, [string]$arguments, [int]$timeoutSec = 30) {
+    # Внешняя программа с ограничением по времени. stdout и stderr вместе.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = $arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    # wsl.exe по умолчанию пишет в UTF-16 — в отчёте была бы каша.
+    try { $psi.EnvironmentVariables['WSL_UTF8'] = '1' } catch { }
     try {
-        $text = & $Body 2>&1 | ForEach-Object { "$_" } | Out-String
-        if ([string]::IsNullOrWhiteSpace($text)) { $text = '(пусто)' }
-        Add-Content -Path $out -Value $text -Encoding UTF8
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    } catch { }
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        [void]$p.Start()
     } catch {
-        Add-Content -Path $out -Value "не удалось получить: $($_.Exception.Message)" -Encoding UTF8
+        return @{ Code = -1; Text = "не запустилось: $($_.Exception.Message)" }
+    }
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($timeoutSec * 1000)) {
+        try { $p.Kill() } catch { }
+        return @{ Code = -2; Text = "не ответило за $timeoutSec с" }
+    }
+    $text = ($outTask.Result + $errTask.Result).TrimEnd()
+    return @{ Code = $p.ExitCode; Text = (Hide-Secrets $text) }
+}
+
+function Add-Block([string]$title, [string]$text) {
+    Add-Line ""
+    Add-Line "### $title"
+    Add-Line ""
+    Add-Line '```'
+    if ([string]::IsNullOrWhiteSpace($text)) { Add-Line '(пусто)' } else { Add-Line $text }
+    Add-Line '```'
+}
+
+function Check([string]$name, [bool]$ok, [string]$detail) {
+    $mark = if ($ok) { 'OK ' } else { 'НЕТ' }
+    $Summary.Add("| $mark | $name | $($detail -replace '\|', '/' -replace "`r?`n", ' ') |") | Out-Null
+}
+
+# ---------------------------------------------------------------- .env ---
+# Только безопасные строки: адрес, порт, имя базы. Никаких паролей/ключей.
+$EnvSafe = @{}
+$SafeKeys = @('APP_PORT', 'BIND_HOST', 'POSTGRES_DB', 'POSTGRES_USER', 'HUB_URL', 'YCLIENTS_COMPANY_ID')
+if (Test-Path $EnvFile) {
+    foreach ($line in (Get-Content $EnvFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ($line -match '^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$') {
+            if ($SafeKeys -contains $Matches[1]) { $EnvSafe[$Matches[1]] = $Matches[2].Trim('"', "'") }
+        }
     }
 }
+$Port = if ($EnvSafe['APP_PORT']) { $EnvSafe['APP_PORT'] } else { '8000' }
+$BindHost = if ($EnvSafe['BIND_HOST']) { $EnvSafe['BIND_HOST'] } else { '127.0.0.1' }
+$DbUser = if ($EnvSafe['POSTGRES_USER']) { $EnvSafe['POSTGRES_USER'] } else { 'rubl' }
+$DbName = if ($EnvSafe['POSTGRES_DB']) { $EnvSafe['POSTGRES_DB'] } else { 'rubl_director' }
 
-Set-Content -Path $out -Value "Диагностика Директора — $(Get-Date -Format 'dd.MM.yyyy HH:mm:ss')" -Encoding UTF8
+Write-Host "Собираю диагностику Пульта, это займёт до двух минут..."
 
-Add-Section 'bootstrap.log (последние 200 строк)' {
-    Get-Content (Join-Path $Target 'log\bootstrap.log') -Tail 200 -ErrorAction Stop
+# ---------------------------------------------------------- компьютер ---
+$os = $null
+try { $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop } catch { }
+$osText = if ($os) { "$($os.Caption) $($os.Version), включён с $($os.LastBootUpTime)" } else { 'не удалось узнать' }
+
+$drive = $null
+try { $drive = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction Stop } catch { }
+$freeGb = if ($drive) { [math]::Round($drive.Free / 1GB, 1) } else { -1 }
+Check 'Свободное место на диске' ($freeGb -ge 5) "$freeGb ГБ свободно на $($env:SystemDrive)"
+
+Check 'Папка Пульта' (Test-Path $AppDir) $AppDir
+Check 'Файл настроек .env' (Test-Path $EnvFile) "порт $Port, доступ $BindHost"
+
+# -------------------------------------------------------------- Docker ---
+$dockerExe = 'docker'
+$dv = Run-Native $dockerExe 'version --format "{{.Client.Version}} / {{.Server.Version}}"' 20
+$dockerOk = ($dv.Code -eq 0)
+Check 'Docker отвечает' $dockerOk $dv.Text
+$dd = Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue
+Check 'Docker Desktop запущен' ($null -ne $dd) $(if ($dd) { 'процесс есть' } else { 'процесса Docker Desktop нет' })
+
+$psA = Run-Native $dockerExe 'ps -a --format "{{.Names}}|{{.Status}}|{{.Image}}"' 20
+$director = $null; $db = $null
+foreach ($row in ($psA.Text -split "`r?`n")) {
+    $parts = $row -split '\|'
+    if ($parts[0] -eq 'rubl_director') { $director = $parts[1] }
+    if ($parts[0] -eq 'rubl_db') { $db = $parts[1] }
 }
-Add-Section 'status.txt (последнее известное состояние)' {
-    Get-Content (Join-Path $Target 'status.txt') -ErrorAction Stop
+Check 'Контейнер базы rubl_db' ($db -match '^Up') $(if ($db) { $db } else { 'контейнера нет' })
+Check 'Контейнер Пульта rubl_director' ($director -match '^Up') $(if ($director) { $director } else { 'контейнера нет' })
+
+$insp = Run-Native $dockerExe 'inspect -f "статус={{.State.Status}} перезапусков={{.RestartCount}} код_выхода={{.State.ExitCode}} нехватка_памяти={{.State.OOMKilled}} запущен={{.State.StartedAt}} ошибка={{.State.Error}}" rubl_director' 20
+
+# ------------------------------------------------------------- адреса ---
+$health = $null; $healthErr = $null
+try {
+    $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -UseBasicParsing -TimeoutSec 8
+    $health = $r.Content
+} catch { $healthErr = $_.Exception.Message }
+Check "Пульт отвечает на этом компьютере (127.0.0.1:$Port)" ($null -ne $health) $(if ($health) { $health } else { $healthErr })
+
+$ips = @()
+try {
+    $ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+        Select-Object -ExpandProperty IPAddress)
+} catch { }
+$lanText = @()
+foreach ($ip in $ips) {
+    $ok = $false
+    try {
+        $c = New-Object System.Net.Sockets.TcpClient
+        $iar = $c.BeginConnect($ip, [int]$Port, $null, $null)
+        $ok = $iar.AsyncWaitHandle.WaitOne(3000) -and $c.Connected
+        $c.Close()
+    } catch { }
+    $lanText += "http://${ip}:$Port — " + $(if ($ok) { 'открывается' } else { 'не открывается' })
 }
-Add-Section 'docker ps -a (все контейнеры, включая упавшие)' {
-    docker ps -a
+$lanDetail = if ($BindHost -eq '127.0.0.1') {
+    'Пульт открыт только на этом компьютере (BIND_HOST=127.0.0.1): с планшетов и телефонов не откроется'
+} else { ($lanText -join '; ') }
+Check 'Адреса Пульта в сети салона' ($BindHost -ne '127.0.0.1' -and ($lanText -join ' ') -match 'открывается') $lanDetail
+
+# ------------------------------------------------------- внешние связи ---
+function Test-Https([string]$url) {
+    try {
+        $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 10
+        return "ответил $($r.StatusCode)"
+    } catch {
+        $resp = $_.Exception.Response
+        if ($resp -ne $null) { return "ответил $([int]$resp.StatusCode)" }
+        return "нет связи: $($_.Exception.Message)"
+    }
 }
-Add-Section 'docker logs rubl_director (последние 300 строк)' {
-    docker logs rubl_director --tail 300
+$yc = Test-Https 'https://api.yclients.com/api/v1/'
+Check 'Связь с YCLIENTS (api.yclients.com)' ($yc -like 'ответил*') $yc
+
+$hubUrl = $EnvSafe['HUB_URL']
+if (-not $hubUrl -and $dockerOk) {
+    $q = Run-Native $dockerExe "exec rubl_db psql -U $DbUser -d $DbName -At -c ""select value from app_settings where key='HUB_URL'""" 20
+    if ($q.Code -eq 0 -and $q.Text -match '^https?://') { $hubUrl = $q.Text.Trim() }
 }
-Add-Section 'docker logs rubl_db (последние 100 строк)' {
-    docker logs rubl_db --tail 100
+if ($hubUrl) {
+    $hub = Test-Https ($hubUrl.TrimEnd('/') + '/v1/health')
+    Check "Связь с общим сервером ($hubUrl)" ($hub -like 'ответил*') "$hub (401 — сервер на месте, ключ проверяется Пультом)"
+} else {
+    Check 'Общий сервер' $true 'не настроен на этом компьютере'
 }
-$Versions = Join-Path $Target 'app\backend\alembic\versions'
-# Миграции этой сборки. Всё остальное в папке — от другой сборки Директора.
-$OurMigrations = @(
-    '0001_initial_schema.py', '0002_cost_model.py', '0003_fixed_monthly.py',
-    '0004_sync_runs.py', '0005_client_admin_note.py', '0006_shifts.py',
-    '0007_cash_balances.py', '0008_telegram_settings.py', '0009_app_settings.py',
-    '0010_monthly_report.py', '0011_acquiring_rows.py', '0012_client_do_not_call.py',
-    '0013_acquiring_source.py', '0014_call_tracking.py', '0015_tags_scripts_callback.py',
-    '0016_status_loyalty_variants.py', '0017_yclients_id_bigint.py'
-)
-Add-Section 'миграции: ревизия базы и головы' {
-    'alembic current:'
-    docker exec rubl_director alembic current
-    'alembic heads:'
-    docker exec rubl_director alembic heads
-}
-Add-Section 'миграции: файлы на диске' {
-    Get-ChildItem $Versions -Filter *.py -ErrorAction Stop |
-        Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize | Out-String -Width 200
-}
-Add-Section 'миграции: чужие файлы (содержимое)' {
-    Get-ChildItem $Versions -Filter *.py -ErrorAction Stop |
-        Where-Object { $OurMigrations -notcontains $_.Name } |
-        ForEach-Object { "----- $($_.Name)"; Get-Content $_.FullName -Encoding UTF8 }
-}
-Add-Section 'docker images' {
-    docker images
-}
-Add-Section 'свободное место на диске' {
-    Get-PSDrive -PSProvider FileSystem |
-        Select-Object Name,
-            @{n = 'Свободно, ГБ'; e = { [math]::Round($_.Free / 1GB, 1) } },
-            @{n = 'Занято, ГБ'; e = { [math]::Round($_.Used / 1GB, 1) } } |
-        Format-Table -AutoSize | Out-String
+
+# ------------------------------------------------------------ миграции ---
+$mig = Run-Native $dockerExe "exec rubl_db psql -U $DbUser -d $DbName -At -c ""select version_num from alembic_version""" 20
+Check 'Версия структуры базы' ($mig.Code -eq 0) $mig.Text
+
+# =========================================================== отчёт ======
+Add-Line "# Диагностика Пульта — $(Get-Date -Format 'dd.MM.yyyy HH:mm')"
+Add-Line ""
+Add-Line "Компьютер: $env:COMPUTERNAME. $osText."
+Add-Line ""
+Add-Line "## Сводка"
+Add-Line ""
+Add-Line "| | Проверка | Результат |"
+Add-Line "|---|---|---|"
+foreach ($s in $Summary) { Add-Line $s }
+Add-Line ""
+Add-Line "## Подробности"
+
+Add-Block 'Состояние контейнера Пульта' $insp.Text
+Add-Block 'docker ps -a' (Run-Native $dockerExe 'ps -a' 20).Text
+Add-Block 'Журнал Пульта (rubl_director, последние 300 строк)' (Run-Native $dockerExe 'logs --tail 300 rubl_director' 40).Text
+Add-Block 'Журнал базы (rubl_db, последние 80 строк)' (Run-Native $dockerExe 'logs --tail 80 rubl_db' 30).Text
+
+$bootLog = Join-Path $Target 'log\bootstrap.log'
+$bootText = if (Test-Path $bootLog) { (Get-Content $bootLog -Tail 150 -Encoding UTF8 -ErrorAction SilentlyContinue) -join "`n" } else { 'нет файла' }
+Add-Block 'Журнал установки и запуска (bootstrap.log, последние 150 строк)' (Hide-Secrets $bootText)
+$statusFile = Join-Path $Target 'status.txt'
+Add-Block 'Последнее состояние запуска (status.txt)' $(if (Test-Path $statusFile) { (Get-Content $statusFile -Encoding UTF8) -join "`n" } else { 'нет файла' })
+
+Add-Block 'Выгрузки из YCLIENTS (последние 8)' (Run-Native $dockerExe "exec rubl_db psql -U $DbUser -d $DbName -P pager=off -c ""select started_at, ok, visits_count, left(error, 300) as error from sync_runs order by id desc limit 8""" 20).Text
+
+$versions = Join-Path $AppDir 'backend\alembic\versions'
+$migFiles = if (Test-Path $versions) { (Get-ChildItem $versions -Filter *.py | Select-Object -ExpandProperty Name) -join "`n" } else { 'нет папки' }
+Add-Block 'Файлы миграций на диске' $migFiles
+
+Add-Block 'Docker: версия' (Run-Native $dockerExe 'version' 20).Text
+Add-Block 'WSL' (Run-Native 'wsl.exe' '-l -v' 20).Text
+Add-Block 'Образы Docker' (Run-Native $dockerExe 'images' 20).Text
+Add-Block 'Сетевые адреса компьютера' ($ips -join "`n")
+Add-Block 'Прокси Windows' (Run-Native 'netsh.exe' 'winhttp show proxy' 10).Text
+Add-Block 'Настройки из .env (без паролей и ключей)' (($EnvSafe.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`n")
+
+$text = ($Lines -join "`r`n")
+$utf8 = New-Object System.Text.UTF8Encoding($true)
+$saved = $null
+foreach ($path in @($Out, (Join-Path $PSScriptRoot $OutName))) {
+    try { [System.IO.File]::WriteAllText($path, $text, $utf8); if (-not $saved) { $saved = $path } } catch { }
 }
 
 Write-Host ""
-Write-Host "Готово: $out"
-Write-Host "Пришлите этот файл разработчику."
-Write-Host ""
-notepad $out
+if ($saved) {
+    Write-Host "Готово. Файл: $saved"
+    Write-Host "Отправьте этот файл разработчику."
+    try { Start-Process notepad.exe -ArgumentList "`"$saved`"" } catch { }
+} else {
+    Write-Host "Не удалось сохранить файл ни на Рабочий стол, ни рядом со скриптом."
+}
