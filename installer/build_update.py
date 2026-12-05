@@ -146,6 +146,7 @@ del /f /q "%APP%\backend\alembic\versions\0013_yclients_id_bigint.py" >nul 2>&1
 del /f /q "%APP%\backend\alembic\versions\0014_merge_foreign_heads.py" >nul 2>&1
 if exist "%~dp0run-diagnostics.ps1" copy /y "%~dp0run-diagnostics.ps1" "%TARGET%\run-diagnostics.ps1" >nul
 if exist "%~dp0Собрать-Диагностику.bat" copy /y "%~dp0Собрать-Диагностику.bat" "%TARGET%\Собрать-Диагностику.bat" >nul
+if exist "%~dp0Диагностика-Пульта.bat" copy /y "%~dp0Диагностика-Пульта.bat" "%TARGET%\Диагностика-Пульта.bat" >nul
 
 rem Step 4: plain-text progress for docker compose and buildx (no console UI);
 rem without it compose up failed at once with "failed to get console".
@@ -252,6 +253,9 @@ pause
 def main(версия: str, заметки: Path) -> Path:
     файлы = файлы_из_git()
     проверки(версия, файлы)
+    from build_diag import main as собрать_диагностику
+
+    диагностика = собрать_диагностику()  # один файл для салона, из run-diagnostics.ps1
     имя = f"Rubl-Director-{версия}"
     readme = (
         f"РублЪ Пульт {версия} — обновление. Один архив для Windows и для Mac.\n\n"
@@ -285,6 +289,7 @@ def main(версия: str, заметки: Path) -> Path:
         z.writestr(команда, UPDATE_COMMAND.replace("{VERSION}", версия).encode("utf-8"))
         z.write(HERE / "run-diagnostics.ps1", f"{имя}/run-diagnostics.ps1")
         z.write(HERE / "Собрать-Диагностику.bat", f"{имя}/Собрать-Диагностику.bat")
+        z.write(диагностика, f"{имя}/Диагностика-Пульта.bat")
 
     with zipfile.ZipFile(выход) as z:
         имена = z.namelist()

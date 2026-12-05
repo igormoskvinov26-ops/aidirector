@@ -237,7 +237,11 @@ Add-Block 'Настройки из .env (без паролей и ключей)'
 $text = ($Lines -join "`r`n")
 $utf8 = New-Object System.Text.UTF8Encoding($true)
 $saved = $null
-foreach ($path in @($Out, (Join-Path $PSScriptRoot $OutName))) {
+# Вторая копия — рядом с тем, что запустили (батник передаёт свою папку).
+$HereDir = if ($env:PULT_DIAG_HERE) { $env:PULT_DIAG_HERE } elseif ($PSScriptRoot) { $PSScriptRoot } else { $null }
+$Places = @($Out)
+if ($HereDir) { $Places += (Join-Path $HereDir $OutName) }
+foreach ($path in $Places) {
     try { [System.IO.File]::WriteAllText($path, $text, $utf8); if (-not $saved) { $saved = $path } } catch { }
 }
 
